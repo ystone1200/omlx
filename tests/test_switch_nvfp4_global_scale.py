@@ -114,10 +114,10 @@ def test_decode_applies_global_scale():
 def test_sorted_prefill_keeps_global_scale_on_the_reroute(monkeypatch):
     m5.apply_m5_gather_qmm_workaround()
 
-    def no_nax(*args, **kwargs):
-        raise AssertionError("the NAX reroute has no global scale input")
+    def no_nax_launch(*args, **kwargs):
+        raise AssertionError("E=4 float32 global_scale should stay on stock")
 
-    monkeypatch.setattr(m5, "_nax_sorted_gather_qmm", no_nax)
+    monkeypatch.setattr(m5._nax, "_launch", no_nax_launch)
     proj, dense = _load_gate(_Block())
     indices = mx.sort(mx.array(np.random.default_rng(2).integers(0, E, 64), mx.uint32))
     x = mx.random.normal((64, 1, K), key=mx.random.key(3))

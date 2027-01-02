@@ -85,10 +85,11 @@ Supported: ``transpose=True``, rhs-indices only, ``x`` of shape
 ``[M, 1, K]`` with a flat sorted ``uint32`` index of length ``M``, bf16/fp16
 activations, N a multiple of 32, affine 4/5/6/8-bit with group 32/64/128
 (scales and biases in the activation dtype), MXFP4 and MXFP8 (group 32) and
-NVFP4 (group 16, no global scale); the epilogue additionally needs
-``2 * n % 64 == 0``, the row map a uint32 ``[M]`` map and fewer than 2**32
-token-row elements. Anything else returns None and the caller keeps the
-stock path.
+NVFP4 (group 16; the plain gather also takes its per-expert global scale,
+applied to the fp32 accumulators before the store as mlx does); the
+epilogue additionally needs ``2 * n % 64 == 0``, the row map a uint32 ``[M]``
+map and fewer than 2**32 token-row elements. Anything else returns None and
+the caller keeps the stock path.
 
 The index must hold each expert's rows as one contiguous run: the tile
 pre-pass relies on it (as mlx 0.32.3's own sorted kernel does), and an
@@ -382,13 +383,14 @@ struct RowQ {
 // FP4: e2m1 values times the group scale, dequantized to bfloat like
 // mlx's fp QuantizedBlockLoader (Wtype = bfloat).
 // GS 32 is MXFP4 (e8m0 scales), GS 16 is NVFP4 (e4m3 scales).
-template <int GS>
+template <int GS, bool GLOBAL_SCALE = false>
 struct Fp4Q {
   using WT = bfloat;
   STEEL_CONST int kBits = 4;
   STEEL_CONST int kGroup = GS;
   STEEL_CONST bool kWordwise = true;
   const device uint8_t* scales;
+  const device float* global_scale;
 
   struct P {
     float s;
@@ -429,6 +431,23 @@ struct Fp4Q {
     return v;
   }
 };
+
+template <typename Q, typename DTile>
+METAL_FUNC void scale_acc(thread DTile&, thread const Q&, const uint32_t) {}
+
+// Like mlx, the fp32 accumulators of an NVFP4 global-scale tile are scaled by
+// global_scale[expert] / (F8E4M3_MAX * F4E2M1_MAX) before the store.
+template <typename DTile>
+METAL_FUNC void scale_acc(
+    thread DTile& D,
+    thread const Fp4Q<16, true>& q,
+    const uint32_t expert) {
+  const float s = q.global_scale[expert] / (F8E4M3_MAX * F4E2M1_MAX);
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < DTile::kElemsPerTile; i++) {
+    D.elems()[i] *= s;
+  }
+}
 
 template <int GS>
 struct Fp8Q {
@@ -976,6 +995,7 @@ METAL_FUNC void gather_seg(
       }
     }
 
+    scale_acc(Dtile, q, expert);
     if constexpr (EPI == 4) {
       store_rounded<T>(Dtile, y + tm * ldy + tn / 2, ldy, int(sgp_sm), args);
     } else if constexpr (kPair) {
@@ -1123,6 +1143,7 @@ METAL_FUNC void gather_db(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
+  scale_acc(D, q, expert);
   if constexpr (EPI == 4) {
     store_rounded<T>(
         D,
@@ -1226,6 +1247,9 @@ _AFFINE_SOURCE = _mm_source(*_AFFINE_MM_Q, mapped=False)
 _FP_SOURCE = _mm_source(*_FP_MM_Q, mapped=False)
 _AFFINE_MAP_SOURCE = _mm_source(*_AFFINE_MM_Q, mapped=True)
 _FP_MAP_SOURCE = _mm_source(*_FP_MM_Q, mapped=True)
+_FP_GS_SOURCE = _mm_source(
+    "using Q = omlx_gqmm::Fp4Q<16, true>;", "Q q{scales, global_scale};", mapped=False
+)
 
 _FP8_MM_Q = ("using Q = omlx_gqmm::Fp8Q<GS>;", "Q q{scales};")
 _FP8_SOURCE = _mm_source(*_FP8_MM_Q, mapped=False)
@@ -1467,6 +1491,8 @@ _SCHED_SEG = 0
 _SCHED_DB = 1
 _SCHED_NAMES = {_SCHED_SEG: "seg", _SCHED_DB: "db"}
 
+_GLOBAL_SCALE = "global_scale"
+
 
 class Plan(NamedTuple):
     """One kernel configuration: schedule, tile rows, K step, layout, pad.
@@ -1601,6 +1627,8 @@ def _get_kernel(kind: str):
             mapped = kind.endswith("_map")
             affine = kind.removesuffix("_map") == "affine"
             inputs = ["x", "w", "scales"] + (["biases"] if affine else [])
+            if kind == "fp_gs":
+                inputs.append("global_scale")
             inputs += ["tiles", "tile_count", "params"]
             if mapped:
                 inputs.append("rmap")
@@ -1609,6 +1637,7 @@ def _get_kernel(kind: str):
                 "affine_map": ("omlx_gqmm_affine_v2_map", _AFFINE_MAP_SOURCE),
                 "fp": ("omlx_gqmm_mxfp4_v2", _FP_SOURCE),
                 "fp_map": ("omlx_gqmm_mxfp4_v2_map", _FP_MAP_SOURCE),
+                "fp_gs": ("omlx_gqmm_nvfp4_global_scale", _FP_GS_SOURCE),
                 "fp8": ("omlx_gqmm_mxfp8", _FP8_SOURCE),
                 "fp8_map": ("omlx_gqmm_mxfp8_map", _FP8_MAP_SOURCE),
                 "row": ("omlx_gqmm_oqh_row", _ROW_SOURCE),
@@ -1624,7 +1653,7 @@ def _get_kernel(kind: str):
         return kernel
 
 
-def _plan(rows: int, experts: int, K: int, N: int) -> Plan:
+def _plan(rows: int, experts: int, K: int, N: int, global_scale: bool = False) -> Plan:
     """Kernel configuration for a call (mean rows per expert and K).
 
     Measured on M5 Ultra (real routing profiles, Qwen3.8 / GLM-5.3 /
@@ -1640,13 +1669,16 @@ def _plan(rows: int, experts: int, K: int, N: int) -> Plan:
       layout (+5-29%);
     - K < 1024 from 120 rows: 96-row seg tiles, 128-deep K steps (+5%).
 
+    For NVFP4 with per-expert global scales and K >= 1024, the 64-row db
+    tiles use the tile-on-x layout even below 36 rows per expert.
+
     Ragged K or N keeps 64-row seg tiles in the plain layout.
     """
     if K % 64 or N % 64:
         return Plan(_SCHED_SEG, 64, 64, 0, 0)
     per_expert = rows / max(1, experts)
     if per_expert < 36 or (K < 1024 and per_expert < 120):
-        return Plan(_SCHED_DB, 64, 64, 0, 0)
+        return Plan(_SCHED_DB, 64, 64, _GX if global_scale and K >= 1024 else 0, 0)
     if K < 1024:
         return Plan(_SCHED_SEG, 96, 128, _GX, 0)
     if per_expert < 48:
@@ -1752,9 +1784,12 @@ def _launch(
     up=None,
     expert_scales=None,
     route_weights=None,
+    global_scale=None,
 ):
     scan = _get_kernel("scan")
     kind = {"affine": "affine", "mxfp8": "fp8", "oqh": "row"}.get(mode, "fp")
+    if global_scale is not None:
+        kind = "fp_gs"
     if row_map is not None and not epi and kind not in ("affine", "fp", "fp8"):
         return None
     if epi:
@@ -1787,6 +1822,8 @@ def _launch(
     template = [("T", x.dtype), ("GS", group_size)]
     if mode == "affine":
         inputs.append(biases)
+    if global_scale is not None:
+        inputs.append(global_scale)
     if mode in ("affine", "oqh"):
         template.append(("BITS", bits))
     if up is not None:
@@ -1880,14 +1917,18 @@ def _self_test(key: tuple) -> Optional[bool]:
 
     K % 64 == 0 must be bit-identical to mlx's sorted kernel (correct
     there); ragged K must match an fp32 dequantized reference to bf16
-    rounding. Returns None when the canary could not be evaluated here
-    (e.g. while a function transformation is being traced); the caller then
-    retries.
+    rounding. A ``_GLOBAL_SCALE`` key suffix runs the NVFP4 global-scale
+    kernel with per-expert scales, against mlx's unsorted kernel for ragged K.
+    Returns None when the canary could not be evaluated here (e.g. while a
+    function transformation is being traced); the caller then retries.
     """
-    dtype, mode, bits, group_size, plan, align_n, align_k = key
+    dtype, mode, bits, group_size, plan, align_n, align_k = key[:7]
     N = 128 if align_n else 96
     K = _canary_k(plan, align_k)
     ref_mode = "affine" if mode == "oqh" else mode
+    global_scale = None
+    if key[7:] == (_GLOBAL_SCALE,):
+        global_scale = mx.linspace(0.37, 4.1, len(_CANARY_COUNTS))
     try:
         wq, scales, biases, wd, x, idx = _canary_problem(
             dtype, ref_mode, bits, group_size, N, K
@@ -1900,34 +1941,48 @@ def _self_test(key: tuple) -> Optional[bool]:
             scales = mx.repeat(kernel_scales[..., None], K // group_size, axis=-1)
             biases = scales * -((2**bits - 1) / 2)
         out = _launch(
-            x, wq, kernel_scales, kernel_biases, idx, group_size, bits, mode, plan, None
+            x,
+            wq,
+            kernel_scales,
+            kernel_biases,
+            idx,
+            group_size,
+            bits,
+            mode,
+            plan,
+            None,
+            global_scale=global_scale,
         )
         if out is None:
             return False
+        stock = partial(
+            _stock_gather_qmm(),
+            x,
+            wq,
+            scales,
+            biases,
+            rhs_indices=idx,
+            transpose=True,
+            group_size=group_size,
+            bits=bits,
+            mode=ref_mode,
+            global_scale=global_scale,
+        )
         if K % 64 == 0:
-            ref = _stock_gather_qmm()(
-                x,
-                wq,
-                scales,
-                biases,
-                rhs_indices=idx,
-                transpose=True,
-                group_size=group_size,
-                bits=bits,
-                mode=ref_mode,
-                sorted_indices=True,
-            )
+            ref = stock(sorted_indices=True)
             ok = bool(mx.array_equal(out, ref).item())
             detail = "not bit-identical to mlx's sorted kernel"
         else:
-            ref = (
-                x.astype(mx.float32)
-                @ wd[idx].swapaxes(-1, -2).astype(mx.float32)
-            )
+            if global_scale is None:
+                ref = x.astype(mx.float32) @ wd[idx].swapaxes(-1, -2).astype(mx.float32)
+                ref_name = "fp32 reference"
+            else:
+                ref = stock().astype(mx.float32)
+                ref_name = "unsorted mlx"
             err = mx.abs(out.astype(mx.float32) - ref).max().item()
             scale = mx.abs(ref).max().item()
-            ok = err <= scale / 64
-            detail = f"max err {err:.3g} vs fp32 reference (max {scale:.3g})"
+            ok = scale > 0 and err <= scale / 64
+            detail = f"max err {err:.3g} vs {ref_name} (max {scale:.3g})"
     except Exception as e:  # noqa: BLE001
         if "transformation" in str(e):
             return None
@@ -1949,7 +2004,9 @@ def _self_test(key: tuple) -> Optional[bool]:
 def _describe(key: tuple) -> str:
     dtype, mode, bits, group_size, plan, align_n, align_k = key[:7]
     epi = ""
-    if len(key) > 7:
+    if key[7:] == (_GLOBAL_SCALE,):
+        epi = " + global scale"
+    elif len(key) > 7:
         limit = key[8]
         if key[7] == _EPI_OAI:
             epi = " + scaled SwiGLU-OAI, split gate/up"
@@ -2162,6 +2219,16 @@ def _checked(key: tuple, test) -> bool:
     return bool(ok)
 
 
+def _is_gpu_call(stream) -> bool:
+    if mx.default_device() != mx.gpu:
+        return False
+    if stream is None:
+        return True
+    if isinstance(stream, (mx.Stream, mx.ThreadLocalStream)):
+        return stream.device == mx.gpu
+    return isinstance(stream, (mx.Device, mx.DeviceType)) and stream == mx.gpu
+
+
 def sorted_gather_qmm(
     x: mx.array,
     w: mx.array,
@@ -2177,6 +2244,7 @@ def sorted_gather_qmm(
     verify: bool = True,
     row_map: mx.array | None = None,
     allow_low_bit_affine: bool = False,
+    global_scale: mx.array | None = None,
 ) -> Optional[mx.array]:
     """``x @ w[indices].T`` for sorted rows on the tensor units.
 
@@ -2184,10 +2252,11 @@ def sorted_gather_qmm(
     the module docstring). ``plan`` pins a configuration (testing); by
     default ``_plan`` picks one. With ``row_map`` (uint32 ``[M]``) the
     sorted rows are ``x[row_map]``, read in place (bit-identical, checked
-    per instantiation as for ``sorted_gather_qmm_swiglu``). Returns None
-    when the call is not supported (see ``supports``), the kernels cannot be
-    built or the instantiation failed its one-time self-test; the caller
-    then keeps the stock path.
+    per instantiation as for ``sorted_gather_qmm_swiglu``). NVFP4 takes
+    ``mx.gather_qmm``'s float32 ``[E]`` ``global_scale`` (not with
+    ``row_map``). Returns None when the call is not supported (see
+    ``supports``), the kernels cannot be built or the instantiation failed
+    its one-time self-test; the caller then keeps the stock path.
     """
     if not supports(
         x,
@@ -2204,13 +2273,25 @@ def sorted_gather_qmm(
         return None
     M, K = int(indices.shape[0]), int(x.shape[2])
     E, N = int(w.shape[0]), int(w.shape[1])
+    # Fewer than 8 global scales would be bound as a constant buffer.
+    if global_scale is not None and (
+        mode != "nvfp4"
+        or E < 8
+        or row_map is not None
+        or global_scale.dtype != mx.float32
+        or global_scale.shape != (E,)
+        or not _is_gpu_call(stream)
+    ):
+        return None
     if plan is None:
-        plan = _plan(M, E, K, N)
+        plan = _plan(M, E, K, N, global_scale=global_scale is not None)
     if plan.sched == _SCHED_DB and (K % 64 or N % 64 or plan.bk != 64):
         # db runs aligned 64-deep K steps only.
         plan = plan._replace(sched=_SCHED_SEG)
     if verify:
         key = (x.dtype, mode, bits, group_size, plan, N % _BN == 0, K % plan.bk == 0)
+        if global_scale is not None:
+            key += (_GLOBAL_SCALE,)
         if not _checked(key, _self_test):
             return None
         if row_map is not None and not _checked(key + ("map",), _self_test_map):
@@ -2227,6 +2308,7 @@ def sorted_gather_qmm(
         plan,
         stream,
         row_map=row_map,
+        global_scale=global_scale,
     )
 
 

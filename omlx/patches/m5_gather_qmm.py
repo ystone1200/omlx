@@ -26,7 +26,8 @@ retires itself once mlx ships a kernel fix.
 
 On NAX hosts every supported sorted call (``transpose=True`` rhs gather
 of ``[M, 1, K]`` rows, bf16/fp16 activations, affine 4/8-bit, MXFP4 or
-NVFP4 weights, at least 4 rows per expert) goes to the runtime-compiled kernel
+NVFP4 weights, the latter also with a per-expert global scale, at least 4
+rows per expert) goes to the runtime-compiled kernel
 in ``m5_gather_qmm_nax`` before any of the above: segmented tile
 scheduling (one expert per 64- to 128-row tile) on the tensor units,
 correct for any K and row count in one dispatch, bit-identical to mlx's
@@ -176,10 +177,12 @@ def _nax_sorted_gather_qmm(x, w, args, kwargs):
         if name in kwargs:
             params[name] = kwargs[name]
     rhs = params.get("rhs_indices")
+    global_scale = params.get("global_scale")
     if (
         not isinstance(x, mx.array)
         or not isinstance(w, mx.array)
         or not isinstance(rhs, mx.array)
+        or not isinstance(global_scale, (mx.array, type(None)))
         or params.get("lhs_indices") is not None
         or not params.get("transpose", True)
     ):
@@ -205,12 +208,14 @@ def _nax_sorted_gather_qmm(x, w, args, kwargs):
         bits=int(bits),
         mode=mode,
         stream=kwargs.get("stream"),
+        global_scale=global_scale,
     )
 
 
 def _gather_qmm_rerouted(x, w, *args, **kwargs):
-    if _global_scale(args, kwargs) is not None:
-        # The NAX kernels take no global scale; keep MLX's kernel.
+    if _global_scale(args, kwargs) is not None and not _nax._is_gpu_call(
+        kwargs.get("stream")
+    ):
         return _original_gather_qmm(x, w, *args, **kwargs)
     if kwargs.get("sorted_indices") and _on_nax_host():
         out = _nax_sorted_gather_qmm(x, w, args, kwargs)

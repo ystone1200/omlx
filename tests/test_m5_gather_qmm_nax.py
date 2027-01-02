@@ -86,15 +86,24 @@ def _routed_rows(tokens, top_k, E, K, dtype, skew, seed=2, x_scale=0.5):
     return x[order // top_k][:, None, :], flat[order]
 
 
-def _nax(x, wq, scales, biases, idx, mode, bits, gs, plan=None):
+def _nax(x, wq, scales, biases, idx, mode, bits, gs, plan=None, global_scale=None):
     out = nax.sorted_gather_qmm(
-        x, wq, scales, biases, idx, group_size=gs, bits=bits, mode=mode, plan=plan
+        x,
+        wq,
+        scales,
+        biases,
+        idx,
+        group_size=gs,
+        bits=bits,
+        mode=mode,
+        plan=plan,
+        global_scale=global_scale,
     )
     assert out is not None
     return out
 
 
-def _stock_sorted(x, wq, scales, biases, idx, mode, bits, gs):
+def _stock_sorted(x, wq, scales, biases, idx, mode, bits, gs, global_scale=None):
     return _stock()(
         x,
         wq,
@@ -105,8 +114,13 @@ def _stock_sorted(x, wq, scales, biases, idx, mode, bits, gs):
         group_size=gs,
         bits=bits,
         mode=mode,
+        global_scale=global_scale,
         sorted_indices=True,
     )
+
+
+def _global_scales(experts):
+    return mx.power(10.0, mx.linspace(-4.0, 3.0, experts))
 
 
 def _fp32_ref(x, wd, idx):
@@ -238,6 +252,112 @@ def test_bit_identical_to_stock_sorted_kernel(mode, bits, gs, dtype, plan, K):
 
 
 @needs_nax
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("plan", _PLANS, ids=_plan_id)
+@pytest.mark.parametrize("k,n", [(256, 128), (384, 96), (160, 128)])
+def test_nvfp4_global_scale_bit_identical_to_stock(dtype, plan, k, n):
+    """Per-expert global scales, aligned and ragged K / N, partial row tiles."""
+    experts = len(_COUNTS)
+    wq, scales, _, _ = _quantized(experts, n, k, "nvfp4", 4, 16, dtype)
+    x, idx = _rows(_COUNTS, k, dtype)
+    global_scale = _global_scales(experts)
+    out = _nax(x, wq, scales, None, idx, "nvfp4", 4, 16, plan, global_scale)
+    ref = _stock_sorted(x, wq, scales, None, idx, "nvfp4", 4, 16, global_scale)
+    _assert_bitwise(out, ref)
+
+
+@needs_nax
+def test_nvfp4_global_scale_scales_the_fp32_sum():
+    """Weights 3 and 2 against x = [1, -1] with unit scales: the fp32 sum 1 is
+    scaled once, not each weight rounded to bf16 after scaling."""
+    experts, n, k, dtype = 8, 64, 64, mx.bfloat16
+    words = mx.zeros((experts, n, k // 8), dtype=mx.uint32)
+    wq = words.at[..., 0].add(0x45)  # e2m1 codes 3.0 and 2.0
+    scales = mx.full((experts, n, k // 16), 0x38, dtype=mx.uint8)  # e4m3 1.0
+    x, idx = _rows((16,) * experts, k, dtype)
+    x = mx.zeros_like(x).at[:, 0, 0].add(1).at[:, 0, 1].add(-1)
+    global_scale = mx.ones((experts,))
+    out = _nax(x, wq, scales, None, idx, "nvfp4", 4, 16, None, global_scale)
+    expect = mx.full(out.shape, 1 / 2688, dtype=mx.float32).astype(dtype)
+    _assert_bitwise(out, expect)
+    _assert_bitwise(
+        _stock_sorted(x, wq, scales, None, idx, "nvfp4", 4, 16, global_scale), expect
+    )
+
+
+def test_global_scale_unsupported_calls_return_none():
+    experts, n, k, rows = 8, 64, 128, 32
+    x = mx.zeros((rows, 1, k), dtype=mx.bfloat16)
+    idx = mx.zeros((rows,), dtype=mx.uint32)
+    w4 = mx.zeros((experts, n, k // 8), dtype=mx.uint32)
+    s16 = mx.zeros((experts, n, k // 16), dtype=mx.uint8)
+    s32 = mx.zeros((experts, n, k // 32), dtype=mx.uint8)
+    ones = mx.ones((experts,))
+
+    def call(global_scale, w=w4, scales=s16, mode="nvfp4", gs=16, **kw):
+        return nax.sorted_gather_qmm(
+            x,
+            w,
+            scales,
+            None,
+            idx,
+            group_size=gs,
+            bits=4,
+            mode=mode,
+            global_scale=global_scale,
+            **kw,
+        )
+
+    for bad in (
+        ones.reshape(experts, 1),
+        mx.array(1.0),
+        ones.astype(mx.float16),
+        mx.ones((experts + 1,)),
+    ):
+        assert call(bad) is None
+    assert call(ones, scales=s32, mode="mxfp4", gs=32) is None
+    assert call(ones, row_map=mx.zeros((rows,), dtype=mx.uint32)) is None
+    assert call(ones[:4], w=w4[:4], scales=s16[:4]) is None
+
+
+def test_global_scale_plan_uses_tile_on_x_below_36_rows(monkeypatch):
+    plain, tile_on_x = P(DB, 64, 64, 0, 0), P(DB, 64, 64, 32, 0)
+    for rows, experts, k, n in [
+        (768, 128, 2560, 2176),  # Raon-1 gate/up, 128 tokens
+        (3840, 128, 1088, 2560),  # Raon-1 down, 640 tokens
+        (2048, 512, 1536, 1536),  # Hy4.1, 128 tokens
+        (17920, 512, 1536, 1536),  # Hy4.1, 1120 tokens
+    ]:
+        assert nax._plan(rows, experts, k, n) == plain
+        assert nax._plan(rows, experts, k, n, global_scale=True) == tile_on_x
+    assert nax._plan(768, 128, 960, 2176, global_scale=True) == plain
+    assert nax._plan(4608, 128, 2560, 2176, global_scale=True) == tile_on_x
+    assert nax._plan(1024, 128, 896, 2176, global_scale=True) == plain
+
+    launched = []
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    monkeypatch.setattr(nax, "_launch", lambda *a, **k: launched.append(a[8]))
+    x = mx.zeros((768, 1, 2560), dtype=mx.bfloat16)
+    idx = mx.zeros((768,), dtype=mx.uint32)
+    wq = mx.zeros((128, 2176, 2560 // 8), dtype=mx.uint32)
+    scales = mx.zeros((128, 2176, 2560 // 16), dtype=mx.uint8)
+    for global_scale in (None, mx.ones((128,))):
+        nax.sorted_gather_qmm(
+            x,
+            wq,
+            scales,
+            None,
+            idx,
+            group_size=16,
+            bits=4,
+            mode="nvfp4",
+            verify=False,
+            global_scale=global_scale,
+        )
+    assert launched == [plain, tile_on_x]
+
+
+@needs_nax
 @pytest.mark.parametrize("bits", [2, 3, 4])
 @pytest.mark.parametrize("plan", _PLANS[:6], ids=_plan_id)
 def test_oqh_row_scales_match_fp32_reference(bits, plan):
@@ -257,17 +377,26 @@ def test_oqh_row_scales_match_fp32_reference(bits, plan):
 
 
 @needs_nax
-@pytest.mark.parametrize("mode,gs", [("affine", 64), ("mxfp4", 32), ("nvfp4", 16)])
+@pytest.mark.parametrize(
+    "mode,gs,scaled",
+    [
+        ("affine", 64, False),
+        ("mxfp4", 32, False),
+        ("nvfp4", 16, False),
+        ("nvfp4", 16, True),
+    ],
+)
 @pytest.mark.parametrize("skew", [0.0, 1.2])
-def test_routed_rows_match_stock(mode, gs, skew):
+def test_routed_rows_match_stock(mode, gs, scaled, skew):
     """SwitchGLU routing (uniform and skewed, empty experts) at MoE shapes."""
     E, N, K = 64, 192, 1152
     wq, scales, biases, _ = _quantized(E, N, K, mode, 4, gs, mx.bfloat16, seed=5)
+    global_scale = _global_scales(E) if scaled else None
     for tokens in (160, 600, 1200):  # 20, 75 and 150 rows per expert
         x, idx = _routed_rows(tokens, 8, E, K, mx.bfloat16, skew)
-        ref = _stock_sorted(x, wq, scales, biases, idx, mode, 4, gs)
+        ref = _stock_sorted(x, wq, scales, biases, idx, mode, 4, gs, global_scale)
         for plan in [None] + _PLANS:
-            out = _nax(x, wq, scales, biases, idx, mode, 4, gs, plan)
+            out = _nax(x, wq, scales, biases, idx, mode, 4, gs, plan, global_scale)
             assert mx.array_equal(out, ref).item(), f"tokens={tokens} plan={plan}"
 
 
@@ -329,8 +458,10 @@ def test_ragged_n_matches_stock(mode, gs, K, forced_plan):
 
 
 @needs_nax
-@pytest.mark.parametrize("mode,gs", [("affine", 64), ("mxfp4", 32)])
-def test_more_than_32768_rows(mode, gs):
+@pytest.mark.parametrize(
+    "mode,gs,scaled", [("affine", 64, False), ("mxfp4", 32, False), ("nvfp4", 16, True)]
+)
+def test_more_than_32768_rows(mode, gs, scaled):
     """One call past the stock kernel's int16 row-offset limit.
 
     Every row is independent, so the stock kernel run on <= 32768-row
@@ -339,18 +470,23 @@ def test_more_than_32768_rows(mode, gs):
     E, N, K = 16, 64, 128
     counts = tuple([2304] * 15 + [4000])  # 38560 rows, heavy last expert
     wq, scales, biases, _ = _quantized(E, N, K, mode, 4, gs, mx.bfloat16)
+    global_scale = _global_scales(E) if scaled else None
     x, idx = _rows(counts, K, mx.bfloat16)
     rows = int(idx.shape[0])
     assert rows > 32768
     half = rows // 2
     ref = mx.concatenate(
         [
-            _stock_sorted(x[:half], wq, scales, biases, idx[:half], mode, 4, gs),
-            _stock_sorted(x[half:], wq, scales, biases, idx[half:], mode, 4, gs),
+            _stock_sorted(
+                x[:half], wq, scales, biases, idx[:half], mode, 4, gs, global_scale
+            ),
+            _stock_sorted(
+                x[half:], wq, scales, biases, idx[half:], mode, 4, gs, global_scale
+            ),
         ]
     )
     for plan in [None] + _PLANS:
-        out = _nax(x, wq, scales, biases, idx, mode, 4, gs, plan)
+        out = _nax(x, wq, scales, biases, idx, mode, 4, gs, plan, global_scale)
         assert mx.array_equal(out, ref).item(), f"plan={plan}"
 
 
@@ -502,6 +638,150 @@ def test_wrapper_routes_sorted_calls_to_nax(installed, monkeypatch):
         rhs_indices=idx, sorted_indices=True,
     )
     assert calls == [True, True]
+
+
+@needs_nax
+def test_wrapper_routes_global_scale_calls_to_nax(installed, monkeypatch):
+    calls = []
+    real = nax.sorted_gather_qmm
+
+    def spy(*args, **kwargs):
+        out = real(*args, **kwargs)
+        calls.append((out is not None, kwargs["stream"]))
+        return out
+
+    monkeypatch.setattr(nax, "sorted_gather_qmm", spy)
+    counts = (20, 0, 50, 7, 64, 1, 30, 9)
+    wq, scales, _, _ = _quantized(len(counts), 128, 256, "nvfp4", 4, 16, mx.bfloat16)
+    x, idx = _rows(counts, 256, mx.bfloat16)
+    global_scale = _global_scales(len(counts))
+    ref = _stock_sorted(x, wq, scales, None, idx, "nvfp4", 4, 16, global_scale)
+    stream = mx.new_stream(mx.gpu)
+    out = mx.gather_qmm(
+        x,
+        wq,
+        scales,
+        rhs_indices=idx,
+        group_size=16,
+        bits=4,
+        mode="nvfp4",
+        global_scale=global_scale,
+        sorted_indices=True,
+        stream=stream,
+    )
+    _assert_bitwise(out, ref)
+    args = (wq, scales, None, None, idx, True, 16, 4, "nvfp4", global_scale)
+    _assert_bitwise(mx.gather_qmm(x, *args, sorted_indices=True), ref)
+    assert calls == [(True, stream), (True, None)]
+
+    with pytest.raises(ValueError, match="Global scale"):
+        mx.gather_qmm(
+            x,
+            wq,
+            scales,
+            rhs_indices=idx,
+            group_size=16,
+            bits=4,
+            mode="nvfp4",
+            global_scale=global_scale.astype(mx.float16),
+            sorted_indices=True,
+        )
+    assert calls[-1] == (False, None)
+
+    monkeypatch.setattr(nax, "_verified", {})
+    monkeypatch.setattr(nax, "_self_test", lambda key: False)
+    out = mx.gather_qmm(x, *args, sorted_indices=True)
+    assert calls[-1] == (False, None)
+    _assert_bitwise(out, ref)
+
+
+@needs_nax
+def test_nvfp4_global_scale_cpu_device_and_stream_keep_stock_behavior(
+    installed, monkeypatch
+):
+    experts, out_dim, in_dim = 8, 128, 128
+    wq, scales, _, _ = _quantized(experts, out_dim, in_dim, "nvfp4", 4, 16, mx.bfloat16)
+    x, idx = _rows((20, 0, 50, 7, 64, 1, 30, 9), in_dim, mx.bfloat16)
+    global_scale = _global_scales(experts)
+    ref = _stock_sorted(
+        x, wq, scales, None, idx, "nvfp4", 4, 16, global_scale=global_scale
+    )
+
+    monkeypatch.setattr(nax, "_verified", {})
+    with mx.stream(mx.cpu):
+        out = mx.gather_qmm(
+            x,
+            wq,
+            scales,
+            rhs_indices=idx,
+            group_size=16,
+            bits=4,
+            mode="nvfp4",
+            global_scale=global_scale,
+            sorted_indices=True,
+            stream=mx.gpu,
+        )
+        _assert_bitwise(out, ref)
+    assert not nax._verified
+
+    launched_target = []
+    real_launch = nax._launch
+
+    def track_launch(*args, **kwargs):
+        launched_target.append(args[0] is x)
+        return real_launch(*args, **kwargs)
+
+    monkeypatch.setattr(nax, "_launch", track_launch)
+    out = mx.gather_qmm(
+        x,
+        wq,
+        scales,
+        rhs_indices=idx,
+        group_size=16,
+        bits=4,
+        mode="nvfp4",
+        global_scale=global_scale,
+        sorted_indices=True,
+    )
+    _assert_bitwise(out, ref)
+    assert True in launched_target
+
+    launched_target.clear()
+    with (
+        mx.stream(mx.cpu),
+        pytest.raises(ValueError, match="only supported on the GPU"),
+    ):
+        mx.gather_qmm(
+            x,
+            wq,
+            scales,
+            rhs_indices=idx,
+            group_size=16,
+            bits=4,
+            mode="nvfp4",
+            global_scale=global_scale,
+            sorted_indices=True,
+        )
+    for cpu_stream in (
+        mx.cpu,
+        mx.Device(mx.cpu),
+        mx.default_stream(mx.cpu),
+        mx.new_thread_local_stream(mx.cpu),
+    ):
+        with pytest.raises(ValueError, match="only supported on the GPU"):
+            mx.gather_qmm(
+                x,
+                wq,
+                scales,
+                rhs_indices=idx,
+                group_size=16,
+                bits=4,
+                mode="nvfp4",
+                global_scale=global_scale,
+                sorted_indices=True,
+                stream=cpu_stream,
+            )
+    assert not launched_target
 
 
 @needs_nax

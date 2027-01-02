@@ -88,6 +88,44 @@ def test_wrapper_drops_sorted_flag_only_when_defective(monkeypatch):
     assert captured["sorted_indices"] is True
 
 
+def test_global_scale_calls_take_the_stock_paths_off_nax(monkeypatch):
+    captured = {}
+
+    def spy(x, w, *args, **kwargs):
+        captured.update(kwargs)
+        return mx.zeros((1,))
+
+    assert apply_m5_gather_qmm_workaround()
+    monkeypatch.setattr(patch_mod, "_original_gather_qmm", spy)
+    monkeypatch.setattr(patch_mod, "_nax_host", False)
+
+    x = mx.zeros((80, 1, 96), dtype=mx.bfloat16)
+    wq = mx.zeros((8, 64, 96 // 8), dtype=mx.uint32)
+    scales = mx.zeros((8, 64, 96 // 16), dtype=mx.uint8)
+    idx = mx.zeros((80,), dtype=mx.uint32)
+    scale = mx.ones((8,), dtype=mx.float32)
+    for device, defective, kept_sorted in (
+        (mx.gpu, False, True),
+        (mx.gpu, True, False),
+        (mx.cpu, True, True),
+    ):
+        monkeypatch.setattr(mx, "default_device", lambda device=device: device)
+        monkeypatch.setattr(patch_mod, "_defective", defective)
+        mx.gather_qmm(
+            x,
+            wq,
+            scales,
+            rhs_indices=idx,
+            group_size=16,
+            bits=4,
+            mode="nvfp4",
+            global_scale=scale,
+            sorted_indices=True,
+        )
+        assert captured["global_scale"] is scale
+        assert captured["sorted_indices"] is kept_sorted
+
+
 def _kernel_defective_here() -> bool:
     if not mx.metal.is_available():
         return False
